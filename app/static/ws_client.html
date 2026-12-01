@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pulse API · WebSocket</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+           margin: 0; padding: 1.5rem; background: #0f172a; color: #e2e8f0; }
+    h1 { font-size: 1.1rem; margin: 0 0 1rem; color: #38bdf8; }
+    .row { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: .75rem; }
+    input { flex: 1 1 10rem; padding: .5rem .6rem; border-radius: .4rem; border: 1px solid #334155;
+            background: #1e293b; color: #e2e8f0; }
+    button { padding: .5rem .9rem; border-radius: .4rem; border: 0; background: #2563eb;
+             color: #fff; cursor: pointer; }
+    button.secondary { background: #475569; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    #status { font-weight: 700; }
+    .ok { color: #4ade80; } .bad { color: #f87171; } .warn { color: #fbbf24; }
+    #log { background: #020617; border: 1px solid #1e293b; border-radius: .4rem;
+           padding: .75rem; height: 60vh; overflow: auto; white-space: pre-wrap; font-size: .85rem; }
+    .msg { border-bottom: 1px solid #1e293b; padding: .25rem 0; }
+    .msg .t { color: #64748b; }
+  </style>
+</head>
+<body>
+  <h1>Pulse API · notificaciones en tiempo real</h1>
+
+  <div class="row">
+    <input id="username" placeholder="username" value="ben_carter" />
+    <input id="password" type="password" placeholder="password" value="pulse-dev-2026" />
+    <button id="connect">Conectar</button>
+    <button id="ping" class="secondary" disabled>Ping</button>
+    <button id="disconnect" class="secondary" disabled>Desconectar</button>
+  </div>
+
+  <div class="row">
+    <span>Estado: <span id="status" class="bad">desconectado</span></span>
+  </div>
+
+  <div id="log"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let socket = null;
+
+    function log(text, cls) {
+      const line = document.createElement("div");
+      line.className = "msg";
+      const time = new Date().toLocaleTimeString();
+      line.innerHTML = `<span class="t">${time}</span> `;
+      const span = document.createElement("span");
+      if (cls) span.className = cls;
+      span.textContent = text;
+      line.appendChild(span);
+      $("log").appendChild(line);
+      $("log").scrollTop = $("log").scrollHeight;
+    }
+
+    function setStatus(text, cls) {
+      $("status").textContent = text;
+      $("status").className = cls;
+    }
+
+    function setButtons(connected) {
+      $("connect").disabled = connected;
+      $("ping").disabled = !connected;
+      $("disconnect").disabled = !connected;
+    }
+
+    async function connect() {
+      const username = $("username").value.trim();
+      const password = $("password").value;
+      if (!username || !password) return;
+      setStatus("autenticando…", "warn");
+      log(`POST /api/v1/auth/token como ${username}…`);
+      try {
+        const body = new URLSearchParams({ username, password });
+        const res = await fetch("/api/v1/auth/token", { method: "POST", body });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.detail || `HTTP ${res.status}`);
+        }
+        const token = (await res.json()).access_token;
+        openSocket(token);
+      } catch (err) {
+        setStatus("error de login", "bad");
+        log(`login falló: ${err.message}`, "bad");
+      }
+    }
+
+    function openSocket(token) {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const url = `${proto}://${location.host}/api/v1/ws/notifications?token=${encodeURIComponent(token)}`;
+      log("abriendo WebSocket…");
+      socket = new WebSocket(url);
+
+      socket.onopen = () => {
+        setStatus("conectado", "ok");
+        setButtons(true);
+        log("handshake completo (101)", "ok");
+      };
+      socket.onmessage = (event) => {
+        let data;
+        try { data = JSON.parse(event.data); } catch { data = event.data; }
+        log(`← ${JSON.stringify(data)}`, data.type === "notification" ? "ok" : "");
+      };
+      socket.onerror = () => log("error del WebSocket", "bad");
+      socket.onclose = (event) => {
+        setStatus(`cerrado (${event.code})`, "bad");
+        setButtons(false);
+        log(`conexión cerrada: código ${event.code}`, "bad");
+        socket = null;
+      };
+    }
+
+    function ping() {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send("ping");
+        log("→ ping");
+      }
+    }
+
+    function disconnect() {
+      if (socket) socket.close(1000, "bye");
+    }
+
+    $("connect").onclick = connect;
+    $("ping").onclick = ping;
+    $("disconnect").onclick = disconnect;
+  </script>
+</body>
+</html>
