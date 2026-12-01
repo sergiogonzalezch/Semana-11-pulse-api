@@ -62,6 +62,9 @@ class Settings(BaseSettings):
 
     # Redis (Week 11): la URL incluye el número de base lógica (/0)
     redis_url: str = "redis://localhost:6379/0"
+    redis_max_connections: int = 20  # conexiones abiertas a la vez, como el pool de la base
+    # Segundos de espera por un comando (y por abrir la conexión) antes de darlo por fallido
+    redis_socket_timeout: float = 1.0
 
     # Revisa la URL apenas se lee, antes de que la app arranque
     @field_validator("database_url")

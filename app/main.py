@@ -6,16 +6,19 @@ import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-# FastAPI, CORS, Request y el formato de error de FastAPI
-from fastapi import FastAPI, Request
+# FastAPI, CORS, Depends, Request y el formato de error de FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+# text para el SELECT del health check; AsyncSession para tipar la sesión
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # El router con toda la v1 de la API
 from app.api import api_router
-# La configuración, la base (arranque y pool) y el manager de WebSockets
+# La configuración, la base (arranque, pool y sesión) y el manager de WebSockets
 from app.config import settings
-from app.database import check_database, engine
+from app.database import check_database, engine, get_db
 from app.exceptions import (
     DuplicateError,
     FileTooLargeError,
@@ -31,12 +34,15 @@ from app.middleware.errors import ErrorHandlingMiddleware
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.request_logging import RequestLoggingMiddleware
 from app.realtime import manager
+# El cliente de Redis: crearlo, revisarlo al arrancar y pedirlo como dependencia
+from app.redis_client import check_redis, create_redis_client, get_redis
+
+# El cliente de Redis y su excepción base, para el health check
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 # El logger de la app
 logger = logging.getLogger("pulse_api")
-
-# Cuándo arrancó: para el uptime del health check
-STARTED_AT = time.monotonic()
 
 # Qué status HTTP es cada error de negocio
 ERROR_STATUS: dict[type[PulseError], int] = {
@@ -65,12 +71,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     settings.outbox_path.parent.mkdir(parents=True, exist_ok=True)
     settings.analytics_path.parent.mkdir(parents=True, exist_ok=True)
+    # Redis: el cliente con su pool, para toda la app. Si no contesta, se avisa (lo hace
+    # check_redis) y la app arranca igual: sin Redis funciona, más lenta (Week 11)
+    app.state.redis = create_redis_client()
+    redis_version = await check_redis(app.state.redis)
+    if redis_version is not None:
+        logger.info("redis connected: %s", redis_version)
+    # Cuándo arrancó: el health check calcula el uptime
+    app.state.started_at = time.monotonic()
     logger.info("%s %s ready on :8000", settings.app_name, settings.version)
     # Aquí corre la app: el yield separa el arranque del apagado
     yield
     # Al apagar: se cierran las conexiones del pool
     await engine.dispose()
     logger.info("database connections closed")
+    # Y las del pool de Redis
+    await app.state.redis.aclose()
+    logger.info("redis pool closed")
 
 
 # La app; lifespan es el arranque/apagado; version y docs salen de Settings
@@ -132,21 +149,32 @@ app.include_router(api_router)
 
 
 @app.get("/", tags=["health"], summary="Health check")
-async def health() -> dict:
-    """La base, el pool, el uptime y las conexiones WebSocket abiertas."""
-    # Si la base no contesta, responde "down" (el request no falla por eso aquí)
+async def health(
+    # El Request (para leer app.state), la sesión de la base y el cliente de Redis
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    redis: Redis = Depends(get_redis),
+) -> dict:
+    """`healthy` si la base y Redis contestan; `degraded` si Redis no: la API sigue
+    funcionando sin caché. Sin base no hay API: eso es un 500."""
+    # Una consulta mínima: si la base no contesta, falla aquí
+    await db.execute(text("SELECT 1"))
+    # Un PING a Redis. Si falla no es un error del request: la API funciona sin Redis
     try:
-        await check_database()
-        database = "up"
-    except RuntimeError:
-        database = "down"
-    # El estado del pool: cuántas conexiones hay abiertas y cuántas libres
+        await redis.ping()
+        redis_status = "ok"
+    # Sin Redis: degradado, pero la respuesta sale igual
+    except RedisError:
+        redis_status = "unavailable"
+    # El estado (degraded si falta Redis), el servicio y su versión
     return {
-        "status": "ok" if database == "up" else "degraded",
-        "app": settings.app_name,
+        "status": "healthy" if redis_status == "ok" else "degraded",
+        "service": "pulse-api",
         "version": settings.version,
-        "database": database,
-        "pool": engine.pool.status(),
-        "uptime_seconds": round(time.monotonic() - STARTED_AT, 1),
+        # Las dos dependencias: la base (obligatoria) y Redis (opcional)
+        "database": "ok",
+        "redis": redis_status,
+        "uptime_seconds": round(time.monotonic() - request.app.state.started_at, 1),
         "websocket_connections": manager.count(),
+        "pool": engine.pool.status(),
     }
