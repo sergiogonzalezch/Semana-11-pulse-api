@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 30
     login_rate_limit_per_minute: int = 5
 
+    # Redis (Week 11): la URL incluye el número de base lógica (/0)
+    redis_url: str = "redis://localhost:6379/0"
+
     # Revisa la URL apenas se lee, antes de que la app arranque
     @field_validator("database_url")
     @classmethod
