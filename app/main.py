@@ -115,8 +115,9 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    # Para que el navegador pueda LEER estos headers de la respuesta
-    expose_headers=["X-Request-ID", "X-Process-Time", "X-RateLimit-Limit", "X-RateLimit-Remaining"],
+    # Headers de la respuesta que el JavaScript del navegador puede leer
+    expose_headers=["X-Request-ID", "X-Process-Time", "X-RateLimit-Limit",
+                    "X-RateLimit-Remaining", "Retry-After", "X-Cache"],
 )
 
 

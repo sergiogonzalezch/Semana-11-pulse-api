@@ -5,9 +5,14 @@ from collections.abc import Awaitable, Callable
 import jwt
 from fastapi import Depends, Query
 from fastapi.security import OAuth2PasswordBearer
+# El cliente de Redis, para tipar get_cache
+from redis.asyncio import Redis
 # El tipo de la sesión que entrega get_db
 from sqlalchemy.ext.asyncio import AsyncSession
 
+# El caché (Week 11) y el cliente de Redis que creó el lifespan
+from app.cache import Cache
+from app.redis_client import get_redis
 # La sesión por request, los errores 401/403 y el modelo User
 from app.database import get_db
 from app.exceptions import ForbiddenError, UnauthorizedError
@@ -39,9 +44,16 @@ from app.services.user_service import UserService
 # todo lo que hace un request es una sola transacción.
 
 
-# Un UserService con su repository, sobre la sesión del request
-def get_user_service(db: AsyncSession = Depends(get_db)) -> UserService:
-    return UserService(db, UserRepository(db))
+# El caché: el cliente de Redis (uno para toda la app) envuelto en lecturas seguras
+def get_cache(redis: Redis = Depends(get_redis)) -> Cache:
+    return Cache(redis)
+
+
+# Un UserService con su repository y el caché, sobre la sesión del request
+def get_user_service(
+    db: AsyncSession = Depends(get_db), cache: Cache = Depends(get_cache)
+) -> UserService:
+    return UserService(db, UserRepository(db), cache)
 
 
 # Lo mismo para categorías
@@ -49,9 +61,14 @@ def get_category_service(db: AsyncSession = Depends(get_db)) -> CategoryService:
     return CategoryService(db, CategoryRepository(db))
 
 
-# Los posts necesitan usuarios, categorías y tags para validar
-def get_post_service(db: AsyncSession = Depends(get_db)) -> PostService:
-    return PostService(db, PostRepository(db), CategoryRepository(db), TagRepository(db))
+# Los posts necesitan categorías y tags para validar, y el caché
+def get_post_service(
+    db: AsyncSession = Depends(get_db), cache: Cache = Depends(get_cache)
+) -> PostService:
+    # Los tres repositories sobre la misma sesión, y el caché
+    return PostService(
+        db, PostRepository(db), CategoryRepository(db), TagRepository(db), cache
+    )
 
 
 # Los comentarios guardan también la notificación para el autor del post

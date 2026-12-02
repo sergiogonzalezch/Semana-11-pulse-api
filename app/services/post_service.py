@@ -10,6 +10,9 @@ from fastapi import UploadFile
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+# El caché y su key, y los TTL de Settings (Week 11)
+from app.cache import BYPASS, Cache, post_key, posts_list_key
+from app.config import settings
 # El 404, los modelos y las reglas de permisos
 from app.exceptions import NotFoundError
 from app.models import Post, Tag, User
@@ -18,29 +21,34 @@ from app.permissions import can_view_post, ensure_owner_or_admin
 from app.repositories.category_repository import CategoryRepository
 from app.repositories.post_repository import PostRepository
 from app.repositories.tag_repository import TagRepository
-# Los schemas de posts y el Enum de roles
-from app.schemas.post import PostCreate, PostStatus, PostUpdate
+# Los schemas de posts (las respuestas, para serializar al caché) y el Enum de roles
+from app.schemas.post import PostCreate, PostPage, PostResponse, PostStatus, PostUpdate
 from app.schemas.user import UserRole
 # Guardar, ubicar y borrar las imágenes en disco
 from app.storage import delete_image, image_path, save_image
 
 
 class PostService:
-    """Las reglas de los posts. Usa tres repositories, todos con la MISMA sesión."""
+    """Las reglas de los posts. Usa tres repositories, todos con la MISMA sesión, y el caché."""
 
-    # Recibe la sesión y los repositories (los arma get_post_service)
+    # Recibe la sesión, los repositories y el caché (los arma get_post_service)
     def __init__(
         self,
+        # La sesión y los tres repositories que la usan
         db: AsyncSession,
         posts: PostRepository,
         categories: CategoryRepository,
         tags: TagRepository,
+        # Y el caché, que comparten todos los requests
+        cache: Cache,
     ) -> None:
         # Se guardan para los métodos de abajo
         self.db = db
         self.posts = posts
         self.categories = categories
         self.tags = tags
+        # El caché: para leer (list_json, get_visible_json) y para invalidar
+        self.cache = cache
 
     # Los argumentos de la página, quién mira y los filtros
     async def list_all(
@@ -67,6 +75,55 @@ class PostService:
             category_id=category_id, tag=tag, author_id=author_id,
             drafts_of=visible_to,
         )
+
+    async def list_json(
+        self,
+        # La página, quién mira y los filtros: lo mismo que recibe list_all
+        skip: int,
+        limit: int,
+        viewer: User | None,
+        status: PostStatus | None = None,
+        category_id: int | None = None,
+        tag: str | None = None,
+        author_id: int | None = None,
+    ) -> tuple[str, str]:
+        """Una página de posts como JSON, y de dónde salió (el header X-Cache)."""
+
+        # Lo que se hace si no está en Redis: la consulta de siempre, serializada
+        async def fetch() -> tuple[str, bool]:
+            # Las mismas reglas de visibilidad de siempre
+            items, total = await self.list_all(
+                skip, limit, viewer,
+                status=status, category_id=category_id, tag=tag, author_id=author_id,
+            )
+            # La página completa, como la devolvía la ruta
+            page = PostPage(items=items, total=total, skip=skip, limit=limit)
+            # Solo la vista anónima es igual para todos: se puede cachear
+            return page.model_dump_json(), viewer is None
+
+        # Con sesión, la lista incluye tus borradores: es tuya, ni se busca en el caché
+        if viewer is not None:
+            # Directo a la base, y X-Cache: BYPASS
+            body, _ = await fetch()
+            return body, BYPASS
+        # Anónimo: una key por página y filtros (el tag, en minúsculas, como lo busca la base)
+        key = posts_list_key(skip, limit, status.value if status else None, category_id,
+                             tag.lower() if tag else None, author_id)
+        return await self.cache.get_or_set(key, settings.cache_ttl_post_list, fetch)
+
+    async def get_visible_json(self, post_id: int, viewer: User | None) -> tuple[str, str]:
+        """El post como JSON, y de dónde salió. Solo se cachea un post publicado: lo ve
+        cualquiera, así que la misma copia sirve para todos."""
+
+        # Si no está en Redis: la base, con las reglas de siempre (404 si no lo puedes ver)
+        async def fetch() -> tuple[str, bool]:
+            post = await self.get_visible(post_id, viewer)
+            body = PostResponse.model_validate(post).model_dump_json()
+            # Un borrador es solo de su autor (y de los admins): no va al caché compartido
+            return body, post.status == PostStatus.PUBLISHED
+
+        # Cache-aside, con el TTL de un post
+        return await self.cache.get_or_set(post_key(post_id), settings.cache_ttl_post, fetch)
 
     async def get_visible(self, post_id: int, viewer: User | None) -> Post:
         """El post, si quien pregunta puede verlo. Un borrador ajeno es un 404, no un 403:

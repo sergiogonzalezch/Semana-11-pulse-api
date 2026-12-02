@@ -1,7 +1,10 @@
-# APIRouter, Depends, File, UploadFile y status de FastAPI
-from fastapi import APIRouter, Depends, File, UploadFile, status
+# APIRouter, Depends, File, UploadFile, Response y status de FastAPI
+from fastapi import APIRouter, Depends, File, Response, UploadFile, status
 # FileResponse sirve un archivo del disco; StreamingResponse, un generator
 from fastapi.responses import FileResponse, StreamingResponse
+
+# El JSON del caché, tal cual, con su header X-Cache
+from app.cache import json_response
 
 # Paginación, filtros, el usuario (obligatorio u opcional), el service y la fábrica de roles
 from app.dependencies import (
@@ -37,19 +40,21 @@ async def list_posts(
     filters: PostFilterParams = Depends(),
     viewer: User | None = Depends(get_optional_user),
     posts: PostService = Depends(get_post_service),
-) -> PostPage:
+) -> Response:
     """Devuelve una página de posts, con filtros opcionales y el total que cumple el filtro.
 
     Pública. Sin token, solo los publicados; con token, también tus borradores (un admin
-    ve todos)."""
-    # El service filtra según quién mira
-    items, total = await posts.list_all(
+    ve todos). La vista anónima se cachea en Redis: el header X-Cache dice si salió de ahí."""
+    # El service filtra según quién mira, y decide si va al caché
+    body, source = await posts.list_json(
+        # La página y quién mira
         page.skip, page.limit, viewer,
+        # Los filtros, tal como llegaron en la query
         status=filters.status, category_id=filters.category_id,
         tag=filters.tag, author_id=filters.author_id,
     )
-    # La respuesta paginada
-    return PostPage(items=items, total=total, skip=page.skip, limit=page.limit)
+    # El JSON tal cual, con X-Cache; response_model=PostPage sigue documentando /docs
+    return json_response(body, source)
 
 
 # GET /posts/export: va ANTES de /{post_id}. Si fuera después, "export" llegaría a
@@ -82,11 +87,14 @@ async def get_post(
     # Quién mira (o None) y el service
     viewer: User | None = Depends(get_optional_user),
     posts: PostService = Depends(get_post_service),
-) -> PostResponse:
+) -> Response:
     """Busca un post por su id, con su autor, su categoría y sus tags. Un borrador solo lo
-    ven su autor y los admins: para los demás es un 404."""
+    ven su autor y los admins: para los demás es un 404. Un post publicado sale de Redis
+    mientras esté en el caché (X-Cache: HIT)."""
     # 404 si no existe o si no lo puedes ver
-    return await posts.get_visible(post_id, viewer)
+    body, source = await posts.get_visible_json(post_id, viewer)
+    # El JSON tal cual, con su X-Cache
+    return json_response(body, source)
 
 
 # POST /posts: editor o admin

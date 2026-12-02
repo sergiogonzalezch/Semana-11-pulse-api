@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     redis_max_connections: int = 20  # conexiones abiertas a la vez, como el pool de la base
     # Segundos de espera por un comando (y por abrir la conexión) antes de darlo por fallido
     redis_socket_timeout: float = 1.0
+    # Cuántos segundos vive cada cosa en el caché: un post cambia poco, la lista más seguido
+    cache_ttl_post: int = 300
+    cache_ttl_post_list: int = 60
+    cache_ttl_user: int = 600
 
     # Revisa la URL apenas se lee, antes de que la app arranque
     @field_validator("database_url")

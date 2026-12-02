@@ -1,6 +1,8 @@
-# APIRouter, Depends y status de FastAPI
-from fastapi import APIRouter, Depends, status
+# APIRouter, Depends, Response y status de FastAPI
+from fastapi import APIRouter, Depends, Response, status
 
+# El JSON del caché, tal cual, con su header X-Cache
+from app.cache import json_response
 # La paginación, el service y la fábrica de roles
 from app.dependencies import PaginationParams, get_user_service, require_role
 # Los schemas y el service de usuarios
@@ -40,10 +42,11 @@ async def list_users(
 # GET /users/{id}: 404 si no existe
 @router.get("/{user_id}", response_model=UserResponse, summary="Obtener un usuario",
             responses=NOT_FOUND)
-async def get_user(user_id: int, users: UserService = Depends(get_user_service)) -> UserResponse:
-    """Busca un usuario por su id."""
+async def get_user(user_id: int, users: UserService = Depends(get_user_service)) -> Response:
+    """Busca un usuario por su id. Sale de Redis mientras esté en el caché (X-Cache)."""
     # El service lanza NotFoundError si no está
-    return await users.get_by_id(user_id)
+    body, source = await users.get_json(user_id)
+    return json_response(body, source)
 
 
 # POST /users: 201 con el usuario creado
