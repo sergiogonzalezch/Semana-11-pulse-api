@@ -11,7 +11,7 @@ from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # El caché y su key, y los TTL de Settings (Week 11)
-from app.cache import BYPASS, Cache, post_key, posts_list_key
+from app.cache import BYPASS, POSTS_LIST_PATTERN, Cache, post_key, posts_list_key
 from app.config import settings
 # El 404, los modelos y las reglas de permisos
 from app.exceptions import NotFoundError
@@ -150,6 +150,8 @@ class PostService:
         # Guarda, confirma y devuelve el post recargado
         await self.posts.add(post)
         await self.db.commit()
+        # Un post nuevo cambia las listas (si está publicado, aparece en la vista anónima)
+        await self.cache.delete_pattern(POSTS_LIST_PATTERN)
         return await self.get_visible(post.id, author)
 
     async def update(self, post_id: int, data: PostUpdate, current_user: User) -> Post:
@@ -176,6 +178,8 @@ class PostService:
             setattr(post, field, value)
         await self.posts.save(post)
         await self.db.commit()
+        # Invalidate on write: DESPUÉS del commit, el post y las listas salen del caché
+        await self.invalidate(post_id)
         # Devuelve el post recargado
         return await self.get_visible(post_id, current_user)
 
@@ -186,6 +190,8 @@ class PostService:
         await self.posts.delete(post)  # comentarios y post_tags: ON DELETE CASCADE
         # Confirma el DELETE
         await self.db.commit()
+        # Fuera del caché: si no, GET seguiría devolviendo un post que ya no existe
+        await self.invalidate(post_id)
         # La fila ya no existe: su imagen en disco tampoco sirve
         if post.image_filename:
             delete_image(post.image_filename)
@@ -209,6 +215,8 @@ class PostService:
         # El commit pasó: ahora sí, fuera la vieja
         if previous:
             delete_image(previous)
+        # El image_url del post cambió: su copia en el caché ya no sirve
+        await self.invalidate(post_id)
         # El post recargado, con su image_url
         return await self.get_visible(post_id, current_user)
 
@@ -242,6 +250,14 @@ class PostService:
             writer.writerow([row.id, row.slug, row.title, row.status, published, row.author])
         # La última fila que quedó en el buffer
         yield buffer.getvalue()
+
+    async def invalidate(self, post_id: int) -> None:
+        """Saca el post y TODAS las listas del caché. Las listas se borran todas: saber en
+        cuáles páginas y filtros aparece el post costaría más que reconstruirlas."""
+        # El post, si estaba
+        await self.cache.delete(post_key(post_id))
+        # Y todas las páginas de la lista, con SCAN
+        await self.cache.delete_pattern(POSTS_LIST_PATTERN)
 
     async def _require_category(self, category_id: int | None) -> None:
         # Una categoría que no existe: 404

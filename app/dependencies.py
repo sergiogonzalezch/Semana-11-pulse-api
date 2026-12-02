@@ -56,9 +56,12 @@ def get_user_service(
     return UserService(db, UserRepository(db), cache)
 
 
-# Lo mismo para categorías
-def get_category_service(db: AsyncSession = Depends(get_db)) -> CategoryService:
-    return CategoryService(db, CategoryRepository(db))
+# Lo mismo para categorías: borrar una cambia los posts que están en el caché
+def get_category_service(
+    db: AsyncSession = Depends(get_db), cache: Cache = Depends(get_cache)
+) -> CategoryService:
+    # Con el caché: al borrar una categoría, CategoryService invalida los posts
+    return CategoryService(db, CategoryRepository(db), cache)
 
 
 # Los posts necesitan categorías y tags para validar, y el caché
