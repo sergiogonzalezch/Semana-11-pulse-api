@@ -21,7 +21,7 @@ class Settings(BaseSettings):
 
     # Nombre y versión que muestra /docs
     app_name: str = "Pulse API"
-    version: str = "0.3.0"
+    version: str = "0.4.0"
     # Sin default: si no está en el entorno ni en el .env, la app no arranca.
     # repr=False: print(settings) no muestra la contraseña.
     database_url: str = Field(repr=False)

@@ -7,8 +7,12 @@ authorization: passwords hashed with bcrypt, login with the OAuth2 password
 flow, JWT access and refresh tokens, roles and ownership. Week 10 made it a
 production-shaped API: one versioned router, real-time notifications over a
 WebSocket, background tasks, post images (upload and download), a streaming CSV
-export, startup checks in `lifespan`, and middleware for rate limiting, request
-tracing and unhandled errors.
+export, startup checks in `lifespan`, and middleware for request tracing and
+unhandled errors. Week 11 moves the parts that used to live in one process into
+**Redis**: a read-through cache with explicit invalidation, rate limiting shared
+by every worker, notification fan-out over pub/sub, and an autosave scratchpad
+for the editor. The API still works when Redis is down: it is slower and loses
+the live extras, not the data.
 
 ## Stack
 
@@ -21,7 +25,8 @@ tracing and unhandled errors.
 - PyJWT (JSON Web Tokens, HS256)
 - WebSockets (`websockets`, through `uvicorn[standard]`) and `BackgroundTasks`
 - aiofiles (async file writes) and python-multipart (file uploads)
-- PostgreSQL 17 (16 or newer works)
+- redis-py (`redis.asyncio`): cache, counters, pub/sub and the autosave
+- PostgreSQL 17 (16 or newer works) and Redis 7
 
 ## Setup
 
@@ -33,13 +38,19 @@ tracing and unhandled errors.
    psql -v ON_ERROR_STOP=1 -d pulse_blog -f 01-schema.sql -f 02-seed.sql -f 04-indexes.sql
    ```
 
-2. Install the dependencies (from this folder):
+2. Start Redis (a throwaway container on the default port is enough):
+
+   ```bash
+   docker run -d --name pulse-redis -p 6379:6379 redis:7-alpine
+   ```
+
+3. Install the dependencies (from this folder):
 
    ```bash
    uv sync
    ```
 
-3. Create your `.env` from the example and fill it in:
+4. Create your `.env` from the example and fill it in:
 
    ```bash
    cp .env.example .env
@@ -51,7 +62,7 @@ tracing and unhandled errors.
    directory. An exported environment variable wins over `.env` (`unset
    DATABASE_URL` if you still export it from Week 8).
 
-4. Bring the schema to the latest migration:
+5. Bring the schema to the latest migration (Week 11 adds no table):
 
    ```bash
    uv run alembic upgrade head
@@ -75,15 +86,18 @@ log in as each role; never use seed passwords outside your machine.
 
 ```bash
 uv run uvicorn app.main:app
+# several workers: the notification fan-out over Redis is what makes this work
+uv run uvicorn app.main:app --workers 2
 ```
 
 At startup the app checks the database (`SELECT version()`) and creates the
 `var/` folders (uploads, outbox, analytics); if PostgreSQL is not reachable it
-does not start. `--reload` works too, but it restarts the app (and drops every
-WebSocket) on each save.
+does not start. Redis is checked too, but it is optional: if it does not answer,
+the app starts anyway and the health check says `degraded`. `--reload` works
+too, but it restarts the app (and drops every WebSocket) on each save.
 
 - API docs: http://localhost:8000/docs (use **Authorize** to log in)
-- Health check: http://localhost:8000/ (database, pool, uptime and open WebSockets)
+- Health check: http://localhost:8000/ (database, Redis, pool, uptime, open WebSockets)
 - WebSocket test page: http://localhost:8000/api/v1/ws/client
 - `DB_ECHO=1 uv run uvicorn app.main:app` prints every SQL statement.
 
@@ -108,11 +122,20 @@ so start the server with higher limits for them:
 RATE_LIMIT_PER_MINUTE=1000 LOGIN_RATE_LIMIT_PER_MINUTE=1000 uv run uvicorn app.main:app
 ```
 
-Full tour of the API against the running server (it creates its own data,
-deletes it at the end and closes the sessions it opened):
+Full tour of the API against the running server (**72 steps**: it also checks
+`X-Cache`, the invalidation of posts and users, the autosave and, when Redis is
+down, the degraded `503`; it creates its own data, deletes it at the end and
+closes the sessions it opened):
 
 ```bash
 uv run python -m scripts.walkthrough
+```
+
+See the Redis side without reading the code (posts cached, an autosave, the
+keys and their TTLs):
+
+```bash
+uv run python -m scripts.redis_tour
 ```
 
 Who can do what, per role, without changing any data:
@@ -135,13 +158,20 @@ Besides `DATABASE_URL` and `JWT_SECRET_KEY`, every setting has a default in
 | Variable | Default | What it does |
 |---|---|---|
 | `APP_ENV` | `development` | `production` hides the exception type and message in 500 responses |
-| `RATE_LIMIT_PER_MINUTE` | `30` | Requests per minute per IP, all routes |
-| `LOGIN_RATE_LIMIT_PER_MINUTE` | `5` | Requests per minute per IP to `POST /api/v1/auth/token` |
+| `RATE_LIMIT_PER_MINUTE` | `30` | Requests per minute, per valid user or per IP, all routes |
+| `LOGIN_RATE_LIMIT_PER_MINUTE` | `5` | Login attempts per minute per IP (sliding window) |
 | `EMAIL_DELAY_SECONDS` | `2.0` | How long the simulated email takes |
 | `OUTBOX_PATH` | `var/outbox.log` | Where the simulated emails are written |
 | `ANALYTICS_PATH` | `var/analytics.log` | One JSON line per analytics event |
 | `UPLOAD_DIR` | `var/uploads` | Post images |
 | `MAX_IMAGE_BYTES` | `5242880` | 5 MB |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection (`/0` is the logical database) |
+| `REDIS_MAX_CONNECTIONS` | `20` | Open connections in the client pool |
+| `REDIS_SOCKET_TIMEOUT` | `1.0` | Seconds to wait for one command before calling it failed |
+| `CACHE_TTL_POST` | `300` | Seconds a cached post lives |
+| `CACHE_TTL_POST_LIST` | `60` | Seconds a cached anonymous post list lives |
+| `CACHE_TTL_USER` | `600` | Seconds a cached user lives |
+| `AUTOSAVE_TTL_SECONDS` | `86400` | Seconds an untouched autosave lives (24 h) |
 
 ## Authentication
 
@@ -170,40 +200,113 @@ admin), **admin**, **owner** (the author or an admin).
 
 | Method | Path | Auth | Description | Errors |
 |---|---|---|---|---|
-| GET | `/` | public | Health check: database, pool, uptime, open WebSockets | |
+| GET | `/` | public | Health check: database, Redis, pool, uptime, open WebSockets | |
 | POST | `/api/v1/auth/register` | public | Create an account (role `user`) | 409, 422 |
-| POST | `/api/v1/auth/token` | public | Log in: access and refresh tokens | 401, 403 inactive, 422 |
+| POST | `/api/v1/auth/token` | public | Log in: access and refresh tokens | 401, 403 inactive, 422, 429 |
 | POST | `/api/v1/auth/refresh` | public | New token pair from a refresh token | 401, 403 |
 | POST | `/api/v1/auth/logout` | public | Revoke a refresh token | 401 |
 | GET | `/api/v1/auth/me` | user | The user of the token | 401, 403 |
 | GET | `/api/v1/users` | admin | List users (`skip`, `limit`) | 401, 403, 422 |
-| GET | `/api/v1/users/{user_id}` | admin | Get a user | 401, 403, 404 |
+| GET | `/api/v1/users/{user_id}` | admin | Get a user (`X-Cache: HIT` when from Redis) | 401, 403, 404 |
 | POST | `/api/v1/users` | admin | Create a user with any role | 401, 403, 409, 422 |
-| PUT | `/api/v1/users/{user_id}` | admin | Partial update: `email`, `role`, `is_active` | 401, 403, 404, 409, 422 |
-| DELETE | `/api/v1/users/{user_id}` | admin | Delete a user without posts | 401, 403, 404, 409 in use |
+| PUT | `/api/v1/users/{user_id}` | admin | Partial update: `email`, `role`, `is_active`; writes `cache:user:{id}` (write-through) | 401, 403, 404, 409, 422 |
+| DELETE | `/api/v1/users/{user_id}` | admin | Delete a user without posts; removes `cache:user:{id}` | 401, 403, 404, 409 in use |
 | GET | `/api/v1/categories` | public | List categories with their `post_count` | |
 | GET | `/api/v1/categories/{category_id}` | public | Get a category | 404 |
 | POST | `/api/v1/categories` | admin | Create a category | 401, 403, 409, 422 |
 | DELETE | `/api/v1/categories/{category_id}` | admin | Delete a category; its posts stay, without category | 401, 403, 404 |
 | GET | `/api/v1/posts/export` | optional | CSV of the posts you can see, streamed (`Content-Disposition: attachment`) | 401 |
-| GET | `/api/v1/posts` | optional | Page of posts: published, plus your drafts (all for admin) | 401, 422 |
-| GET | `/api/v1/posts/{post_id}` | optional | Get a post; someone else's draft is a 404 | 401, 404 |
+| GET | `/api/v1/posts` | optional | Page of posts: published, plus your drafts (all for admin); anonymous pages are cached | 401, 422 |
+| GET | `/api/v1/posts/{post_id}` | optional | Get a post (`X-Cache: HIT` when from Redis); someone else's draft is a 404 | 401, 404 |
 | POST | `/api/v1/posts` | editor+ | Create a post; the author is the token's user | 401, 403, 404, 409, 422 |
-| PUT | `/api/v1/posts/{post_id}` | owner | Partial update | 401, 403, 404, 409, 422 |
-| DELETE | `/api/v1/posts/{post_id}` | owner | Delete a post with its comments, tags and image | 401, 403, 404 |
-| POST | `/api/v1/posts/{post_id}/image` | owner | Upload (or replace) the post image: multipart field `file`, JPEG or PNG, up to 5 MB | 401, 403, 404, 413, 415 |
+| PUT | `/api/v1/posts/{post_id}` | owner | Partial update; invalidates the post and the lists | 401, 403, 404, 409, 422 |
+| DELETE | `/api/v1/posts/{post_id}` | owner | Delete a post with its comments, tags and image; invalidates the post and the lists | 401, 403, 404 |
+| POST | `/api/v1/posts/{post_id}/image` | owner | Upload (or replace) the image: multipart `file`, JPEG or PNG, up to 5 MB; invalidates the post | 401, 403, 404, 413, 415 |
 | GET | `/api/v1/posts/{post_id}/image` | optional | The post image (`image/png` or `image/jpeg`) | 401, 404 |
 | GET | `/api/v1/posts/{post_id}/comments` | optional | Comments of a post you can see | 401, 404 |
-| POST | `/api/v1/posts/{post_id}/comments` | user | Comment on a post; the post author gets a notification (WebSocket + email) | 401, 403, 404, 422 |
+| POST | `/api/v1/posts/{post_id}/comments` | user | Comment on a post; the post author gets a notification (pub/sub + email) | 401, 403, 404, 422 |
 | PUT | `/api/v1/comments/{comment_id}` | owner | Edit a comment | 401, 403, 404, 422 |
 | DELETE | `/api/v1/comments/{comment_id}` | owner | Delete a comment | 401, 403, 404 |
 | GET | `/api/v1/notifications` | user | Your notifications, newest first (`unread_only`, `skip`, `limit`), with `total` and `unread` | 401, 422 |
 | PUT | `/api/v1/notifications/{notification_id}/read` | user | Mark one of yours as read (someone else's is a 404) | 401, 404 |
+| GET | `/api/v1/autosave` | user | The autosave of the token's user; 404 when there is nothing | 401, 404, 503 |
+| PUT | `/api/v1/autosave` | user | Save part of the draft in Redis (only the fields sent; unknown fields are 422) | 401, 422, 503 |
+| DELETE | `/api/v1/autosave` | user | Discard the autosave (204) | 401, 503 |
 | WS | `/api/v1/ws/notifications?token=<access token>` | user | Real-time notifications. First message: `{"type": "connected", "user": ..., "unread": n}`; then `{"type": "notification", "data": {...}}`. Send `ping`, get `{"type": "pong"}` | handshake 403 |
 
 Every response carries `X-Request-ID` (send your own to trace a request) and
 `X-Process-Time`. Responses that passed the rate limiter carry
-`X-RateLimit-Limit` and `X-RateLimit-Remaining`.
+`X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`. A 429 adds
+`Retry-After`. Cached responses also carry `X-Cache`: `HIT` (from Redis),
+`MISS` (from the database, now cached) or `BYPASS` (from the database and not
+cached, e.g. an authenticated post list).
+
+## Redis (Week 11)
+
+Redis is an **optional extra**. PostgreSQL is still the source of truth. If
+Redis is down, the cache misses and goes to the database, the rate limiter
+fails open, notifications fall back to the local worker, and the autosave
+answers 503. Nothing is lost except the ephemeral draft.
+
+Every key has a name, a type, a TTL and an owner:
+
+| Key | Type | TTL | Written by | Purpose |
+|---|---|---|---|---|
+| `cache:post:{id}` | string (JSON) | 300 s (±10%) | `app/cache.py` | A published post |
+| `cache:user:{id}` | string (JSON) | 600 s (±10%) | `app/cache.py` | A user profile |
+| `cache:posts:list:{skip}:{limit}:{status}:{category}:{tag}:{author}` | string (JSON) | 60 s (±10%) | `app/cache.py` | An anonymous page of posts |
+| `lock:cache:post:{id}` | string | 5 s | `app/cache.py` | Stampede lock: one request rebuilds a missing key |
+| `ratelimit:user:{id}:{window}` | string (counter) | 60 s | `app/middleware/rate_limit.py` | Requests this minute by user |
+| `ratelimit:ip:{ip}:{window}` | string (counter) | 60 s | `app/middleware/rate_limit.py` | Requests this minute by IP |
+| `ratelimit:login:{ip}` | sorted set | 60 s | `app/middleware/rate_limit.py` | Login attempts in the last minute (sliding) |
+| `autosave:user:{id}` | hash | 86400 s | `app/services/autosave_service.py` | What the editor is writing |
+| `notifications:user:{id}` | pub/sub channel | — | `app/tasks.py` | Live notification fan-out |
+
+**Read-through cache.** The first `GET` goes to PostgreSQL, serialises the
+response and stores it; the next one comes from Redis without touching the
+database. Only responses that are the same for everyone are cached: a published
+post, a user, an anonymous post list. A logged-in post list is `BYPASS`.
+
+**Invalidation is explicit.** Every write that changes a cached value deletes
+its key in the same request, before answering:
+
+| Write | Keys invalidated |
+|---|---|
+| `PUT /posts/{id}`, `DELETE /posts/{id}`, `PUT /posts/{id}/image` | `cache:post:{id}` and `cache:posts:list:*` (deleted) |
+| `PUT/PATCH /users/{id}` | `cache:user:{id}` (written again, write-through: the next read is a HIT) |
+| `DELETE /users/{id}` | `cache:user:{id}` (deleted) |
+
+Comments do not touch the cache: a post's cached JSON has no comment count and
+comment lists are not cached. Post writes and user deletes invalidate; a user
+update writes the new JSON in the same request. The TTL is the ceiling, not the
+strategy. Lists are invalidated with `SCAN` (`cache:posts:list:*`), never with
+`KEYS`.
+
+**Jitter and stampede.** TTLs are randomised by ±10 % so keys created together
+do not expire together. When a hot key is missing, only the request that takes
+`lock:cache:post:{id}` (`SET NX EX 5`) hits the database; the others poll Redis
+every 50 ms for up to a second and read the fresh value. If the builder dies,
+the lock expires by itself.
+
+**Rate limiting.** The general limit is a fixed window (`INCR` + `EXPIRE NX` in
+one `MULTI`/`EXEC`): a counter per user (if the access token is valid) or per
+IP, with the window number in the key so it rolls over on its own. Login uses a
+sliding window (a sorted set of timestamps): 5 attempts in the last exact
+minute, not 5 in the clock minute. The middleware runs before the routers and
+is **fail-open**: if Redis does not answer, the request is allowed.
+
+**Pub/sub.** A new comment stores the notification in PostgreSQL and then
+`tasks.py` publishes it to `notifications:user:{id}`. Every worker runs
+`realtime.listen`, subscribed to `notifications:user:*`; each one forwards the
+message to its own WebSockets, so a socket gets the notification no matter which
+worker handled the comment. With Redis down, `push_notification` falls back to
+the local `ConnectionManager`.
+
+**Autosave.** `PUT /autosave` writes only the fields that arrived into a Redis
+hash (`HSET`) and renews the TTL in the same transaction (`MULTI`/`EXEC`); a
+partial save does not erase the other fields. `GET` returns the hash and
+`expires_in` (the remaining TTL). `DELETE` removes it. This is the only route
+that needs Redis: without it, the answer is `503 SERVICE_UNAVAILABLE`.
 
 ## Background tasks
 
@@ -211,7 +314,7 @@ They run after the response is sent, in the same process:
 
 | When | Task | Where to see it |
 |---|---|---|
-| Someone comments on your post | `push_notification`: the notification over your WebSockets | `scripts.ws_listen`, the test page |
+| Someone comments on your post | `push_notification`: publish over Redis (fallback: local WebSockets) | `scripts.ws_listen`, the test page, the log `published to N worker(s)` |
 | Someone comments on your post | `send_comment_email`: a simulated email (waits `EMAIL_DELAY_SECONDS`) | `var/outbox.log` |
 | Someone registers | `log_event("user_registered")` | `var/analytics.log` |
 
@@ -229,12 +332,13 @@ Business errors share one format:
 |---|---|---|
 | `UNAUTHORIZED` | 401 | No token, invalid or expired token, wrong username or password, spent refresh token. Comes with `WWW-Authenticate: Bearer` |
 | `FORBIDDEN` | 403 | Inactive account, a role that is not enough, or a resource that is not yours |
-| `NOT_FOUND` | 404 | The resource does not exist (or is a draft you cannot see) |
+| `NOT_FOUND` | 404 | The resource does not exist (or is a draft you cannot see, or the autosave is empty) |
 | `DUPLICATE` | 409 | A unique value that is already taken |
 | `IN_USE` | 409 | A user with posts cannot be deleted |
 | `FILE_TOO_LARGE` | 413 | An image over 5 MB |
 | `UNSUPPORTED_MEDIA_TYPE` | 415 | Not JPEG or PNG, or the bytes don't match the declared type |
-| `RATE_LIMITED` | 429 | Too many requests from your IP. Comes with `Retry-After` |
+| `RATE_LIMITED` | 429 | Too many requests (per user or IP; login has its own). Comes with `Retry-After` and `X-RateLimit-*` |
+| `SERVICE_UNAVAILABLE` | 503 | Redis is down and the route needs it (the autosave) |
 | `INTERNAL_ERROR` | 500 | An unhandled error. Comes with `request_id`; in development, also `debug` |
 
 401 means "we don't know who you are"; 403 means "we know, and you can't".
@@ -253,21 +357,23 @@ pulse-api/
 │   ├── api.py                 # api_router: every router under /api/v1
 │   ├── config.py              # Settings with pydantic-settings: .env and environment
 │   ├── database.py            # engine (one per app), async_session_factory, get_db
+│   ├── redis_client.py        # create, check and close the Redis client (Week 11)
+│   ├── cache.py               # X-Cache, keys, TTLs, jitter and the stampede lock (Week 11)
+│   ├── realtime.py            # ConnectionManager + pub/sub publish/listen (Week 11)
 │   ├── security.py            # bcrypt (pwdlib) and JWT (PyJWT)
 │   ├── permissions.py         # who can see a post, owner-or-admin rule
 │   ├── exceptions.py          # PulseError and its subclasses
-│   ├── realtime.py            # ConnectionManager: open WebSockets per user
-│   ├── tasks.py               # background tasks: push, email, analytics
+│   ├── tasks.py               # background tasks: pub/sub push, email, analytics
 │   ├── storage.py             # post images on disk: validate, save, delete
-│   ├── dependencies.py        # services per request, get_current_user, require_role
+│   ├── dependencies.py        # services per request, get_redis, get_current_user, require_role
 │   ├── models/                # SQLAlchemy models (Week 7 schema + auth columns and tables)
 │   ├── schemas/               # Pydantic: what comes in and what goes out
 │   ├── repositories/          # SQL only: one repository per model, no commit
-│   ├── services/              # business rules and the commit
-│   ├── routers/               # HTTP only, plus the WebSocket (ws.py)
+│   ├── services/              # business rules and the commit (post/user cache, autosave)
+│   ├── routers/               # HTTP only, plus the WebSocket (ws.py) and autosave.py
 │   ├── static/                # ws_client.html, the WebSocket test page
-│   └── middleware/            # tracing (X-Request-ID), errors, rate limiting
-├── scripts/                   # walkthrough, access_matrix, list_routes, ws_listen
+│   └── middleware/            # tracing, errors, rate limiting (Redis, Week 11)
+├── scripts/                   # walkthrough, redis_tour, access_matrix, list_routes, ws_listen
 └── var/                       # git-ignored: uploads/, outbox.log, analytics.log
 ```
 
@@ -282,6 +388,8 @@ pulse-api/
 | `d4a7e1c9b2f5` add notifications table | `notifications` (recipient, actor, post, comment, `kind`, `read_at`), every FK with `ON DELETE CASCADE` |
 | `e8b3f6a2c9d1` add image_filename to posts | `posts.image_filename VARCHAR(64)`, nullable: existing posts have no image |
 
+Week 11 adds no migration: its state lives in Redis, not in PostgreSQL.
+
 ```bash
 uv run alembic current          # where the database is
 uv run alembic history          # every revision
@@ -295,13 +403,36 @@ that already has rows.
 
 ## Design decisions
 
+Week 11:
+
+- **Redis is optional; PostgreSQL is the truth.** Every Redis read and write is
+  wrapped: a failure becomes a miss, a skip or a 503, never a 500 for the rest
+  of the API.
+- **A cache is judged by its invalidation.** Post writes delete the keys they
+  make stale, a user update writes the new JSON (write-through) and a user
+  delete removes the key. The TTL only bounds a missed invalidation.
+- **Only shared responses are cached.** A published post, a user, an anonymous
+  list. Anything that depends on who asks is `BYPASS`.
+- **Fail-open for rate limits, fail-closed for the autosave.** A limiter that
+  cannot count should not block; a save that cannot save should say so.
+- **Counters and caches live in Redis, not in the process.** With several
+  workers the limit is shared, and a restart does not reset it.
+- **Login has its own sliding window.** Five attempts in the exact last minute,
+  not five in the clock minute.
+- **Notifications are stored, then published.** The notification is part of the
+  comment transaction; pub/sub is only the fast path to the live socket. If it
+  is missed, the inbox still has it.
+- **The pub/sub listener reconnects by itself.** A `while True` with a one
+  second backoff: Redis can restart without restarting the API.
+- **The autosave is a hash, not a row.** It is ephemeral, per user, and never
+  appears in any list; `HSET` touches only the fields that arrived.
+
 Week 10:
 
 - **One versioned router.** Each router has its own prefix (`/posts`); `/api/v1`
   is set once, in `app/api.py`. A `v2` would be a second router.
-- **Notifications are stored, then pushed.** The comment and its notification
-  are inserted in the same transaction. The WebSocket push is a best effort:
-  whoever was offline reads them later with `GET /api/v1/notifications`.
+- **Notifications are stored, then pushed** (now over Redis pub/sub; the
+  fallback keeps the local worker working).
 - **The WebSocket authenticates before `accept()`**, with the access token in
   the query string (browsers can't set headers on a WebSocket). It opens its own
   short session instead of `Depends(get_db)`, so an open socket doesn't hold a
@@ -315,13 +446,13 @@ Week 10:
 - **The CSV export is streamed** from a server-side cursor: memory stays flat
   whatever the number of posts. `/posts/export` is declared before
   `/posts/{post_id}`, or it would be a 422.
-- **Fail fast at startup**: no database, no app.
+- **Fail fast at startup**: no database, no app. Redis is the exception: the
+  app starts degraded.
 - **Middleware order matters.** The last one registered is the outermost:
   CORS (outermost), tracing, errors, rate limiting (innermost). So a 429 or a
   500 still carries CORS headers and `X-Request-ID`, and is logged.
-- **Rate limits and the WebSocket manager live in memory**, per process: with
-  several workers or servers each one counts on its own. Week 11 moves them to
-  Redis.
+- **Rate limits are now shared** through Redis (erased the Week 10 in-memory
+  note); the WebSocket fan-out is shared through pub/sub.
 
 Week 9:
 
@@ -355,9 +486,24 @@ Week 9:
   name, deletes are done by PostgreSQL (`passive_deletes=True`), and a user
   with posts cannot be deleted (409).
 
+## Redis in the terminal
+
+```bash
+docker exec pulse-redis redis-cli PING
+docker exec pulse-redis redis-cli KEYS '*'                       # dev only: use SCAN in production
+docker exec pulse-redis redis-cli TYPE cache:post:1
+docker exec pulse-redis redis-cli TTL cache:post:1
+docker exec pulse-redis redis-cli GET cache:post:1
+docker exec pulse-redis redis-cli HGETALL autosave:user:2
+docker exec pulse-redis redis-cli ZCARD ratelimit:login:127.0.0.1
+docker exec pulse-redis redis-cli PUBSUB NUMPAT                  # workers listening to pub/sub
+docker exec pulse-redis redis-cli FLUSHDB                        # dev only
+```
+
 ## Not implemented yet
 
-A shared rate limiter and WebSocket fan-out across processes (Redis, Week 11),
-a persistent task queue for emails, a real email provider, image resizing, a
+A Redis cluster or Sentinel, Redis persistence for the autosave, caching and
+invalidating post lists by tag, a shared counter of cache hits and 429s, a
+persistent task queue for emails, a real email provider, image resizing, a
 scheduled cleanup of expired refresh tokens, and revoking an access token
 before it expires.

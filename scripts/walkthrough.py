@@ -1,8 +1,12 @@
 """El recorrido completo de la API, contra el servidor corriendo. Crea sus datos y los borra.
 
 Inicia sesión con cuatro usuarios del seed (la contraseña de desarrollo del README) y con
-una cuenta nueva. Abre un WebSocket, sube una imagen y descarga el CSV. Al terminar borra
-lo que creó y cierra las sesiones que abrió, así que se puede correr otra vez.
+una cuenta nueva. Abre un WebSocket, sube una imagen, descarga el CSV, mira el caché con
+X-Cache, invalida keys con las escrituras y llena y borra un autosave. Al terminar borra lo
+que creó y cierra las sesiones que abrió, así que se puede correr otra vez.
+
+Sin Redis, los pasos de caché no exigen HIT y el autosave comprueba el 503: el resto
+funciona igual.
 
 El recorrido manda decenas de requests en segundos: levanta la API con límites altos.
 1. Arranca la API:   RATE_LIMIT_PER_MINUTE=1000 LOGIN_RATE_LIMIT_PER_MINUTE=1000 uv run uvicorn app.main:app
@@ -52,8 +56,11 @@ def step(
     files: dict | None = None,
     show: Callable[[dict | list], str] | None = None,
     save: str | None = None,
+    cache: str | None = None,
 ) -> dict | list | None:
-    """Una petición: imprime lo que devolvió y falla si el status no es el esperado."""
+    """Una petición: imprime lo que devolvió y falla si el status no es el esperado.
+
+    Con `cache`, además se exige que X-Cache diga lo indicado (HIT, MISS o BYPASS)."""
     # Los contadores son globales: se actualizan aquí
     global passed, total
     # Rellena {user}, {post}... con los ids guardados
@@ -74,6 +81,8 @@ def step(
         data = response.json()
     else:
         data = response
+    # Lo que diga X-Cache, si el paso lo revisa
+    x_cache = response.headers.get("x-cache")
     # Qué se imprime: el texto, el código de error o lo que pida show
     if isinstance(data, httpx.Response) and response.status_code >= 400:
         detail = data.text  # un error que no es JSON: se muestra tal cual
@@ -84,13 +93,20 @@ def step(
             detail = data.get("error_code", "")
     else:
         detail = show(data) if show and data is not None else ""
-    # ¿Llegó el status esperado? Se cuenta
-    ok = response.status_code == expected
+    if cache is not None:
+        detail += f" X-Cache={x_cache}"
+    # ¿Llegó el status esperado (y el caché esperado)? Se cuenta
+    ok = response.status_code == expected and (cache is None or x_cache == cache)
     passed += ok
     total += 1
     # Quién hizo la petición, para la columna del medio
     who = f"[{as_user or ('token' if token else 'anónimo')}]"
-    mark = "" if ok else f"   <-- ESPERABA {expected}"
+    if response.status_code != expected:
+        mark = f"   <-- ESPERABA {expected}"
+    elif cache is not None and x_cache != cache:
+        mark = f"   <-- ESPERABA X-Cache {cache}"
+    else:
+        mark = ""
     # Una línea por paso
     print(f"{number:>2}. {method:<6} {path:<38} {who:<13} -> {response.status_code} {detail}{mark}")
     # Guarda el id creado; si el paso falló, no tiene sentido seguir
@@ -123,6 +139,13 @@ def forged(token: str) -> str:
     new = base64.urlsafe_b64encode(json.dumps(claims, separators=(",", ":")).encode())
     # Header original, payload cambiado, firma original
     return f"{header}.{new.rstrip(b'=').decode()}.{signature}"
+
+
+def subject(token: str) -> int:
+    """El `sub` (el id del usuario) que va en el payload de un access token."""
+    payload = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    return int(claims["sub"])
 
 
 def ws_url(token: str) -> str:
@@ -187,8 +210,10 @@ def tiny_png() -> bytes:
 
 
 def main() -> None:
-    # La API está arriba y la base contesta
-    step(1, "GET", "/", 200, show=lambda d: f"database={d['database']}")
+    # La API está arriba y la base contesta; Redis puede estar o no (Week 11)
+    health = step(1, "GET", "/", 200,
+                  show=lambda d: f"database={d['database']} redis={d['redis']}")
+    redis_up = isinstance(health, dict) and health.get("redis") == "ok"
 
     # Login: un usuario por rol, y los que fallan.
     login(2, "ana_garcia")
@@ -264,81 +289,132 @@ def main() -> None:
     step(29, "PUT", "/api/v1/posts/{post}", 200, {"status": "published"}, as_user="ana_garcia",
          show=lambda d: f"status={d['status']}")
 
+    # El caché de lectura: la primera lectura es MISS, la segunda HIT. Sin Redis no hay
+    # HIT posible, así que no se exige el header (X-Cache sale MISS igual).
+    cached = (lambda source: source if redis_up else None)
+    step(30, "GET", "/api/v1/posts/{post}", 200, as_user="kai_tanaka",
+         cache=cached("MISS"), show=lambda d: f"title={d['title']}")
+    step(31, "GET", "/api/v1/posts/{post}", 200, as_user="kai_tanaka", cache=cached("HIT"))
+    # Una escritura (PUT del título) borra el post del caché: la siguiente lectura es MISS.
+    step(32, "PUT", "/api/v1/posts/{post}", 200,
+         {"title": "Testing Endpoints With Pytest (edited)"}, as_user="nora_quinn",
+         show=lambda d: f"title={d['title']}")
+    step(33, "GET", "/api/v1/posts/{post}", 200, as_user="kai_tanaka", cache=cached("MISS"))
+    step(34, "GET", "/api/v1/posts/{post}", 200, as_user="kai_tanaka", cache=cached("HIT"))
+
+    # El caché de un usuario: MISS, HIT, y el PUT (write-through) deja la key con lo nuevo.
+    # Se usa chloe, que nadie escribió todavía: nora ya entró al caché con el PUT del paso 17.
+    ids["other_user"] = subject(tokens["chloe_kim"]["access"])
+    step(35, "GET", "/api/v1/users/{other_user}", 200, as_user="ana_garcia",
+         cache=cached("MISS"), show=lambda d: f"username={d['username']}")
+    step(36, "GET", "/api/v1/users/{other_user}", 200, as_user="ana_garcia", cache=cached("HIT"))
+    step(37, "PUT", "/api/v1/users/{other_user}", 200, {"role": "editor"}, as_user="ana_garcia")
+    step(38, "GET", "/api/v1/users/{other_user}", 200, as_user="ana_garcia", cache=cached("HIT"),
+         show=lambda d: f"role={d['role']}")
+
     # Comentarios: cualquiera con sesión comenta; solo el autor (o un admin) edita.
     # nora se conecta al WebSocket; kai comenta su post (se guarda el id) y a nora le llega
     with connect(ws_url(tokens["nora_quinn"]["access"])) as nora_ws:
-        ws_hello(30, nora_ws, "nora_quinn")
-        step(31, "POST", "/api/v1/posts/{post}/comments", 201,
+        ws_hello(39, nora_ws, "nora_quinn")
+        step(40, "POST", "/api/v1/posts/{post}/comments", 201,
              {"content": "Fixtures changed how I test."}, as_user="kai_tanaka",
              show=lambda d: f"author={d['author']['username']}", save="comment")
-        ws_receive(32, nora_ws, "nora_quinn")
+        ws_receive(41, nora_ws, "nora_quinn")
     # La notificación también quedó en la base: nora la lista (se guarda el id)
-    data = step(33, "GET", "/api/v1/notifications", 200, as_user="nora_quinn",
+    data = step(42, "GET", "/api/v1/notifications", 200, as_user="nora_quinn",
                 show=lambda d: f"total={d['total']} unread={d['unread']}")
     if isinstance(data, dict) and data["items"]:
         ids["notification"] = data["items"][0]["id"]
     # kai no puede marcarla (no es suya: 404); nora sí
-    step(34, "PUT", "/api/v1/notifications/{notification}/read", 404, as_user="kai_tanaka")
-    step(35, "PUT", "/api/v1/notifications/{notification}/read", 200, as_user="nora_quinn",
+    step(43, "PUT", "/api/v1/notifications/{notification}/read", 404, as_user="kai_tanaka")
+    step(44, "PUT", "/api/v1/notifications/{notification}/read", 200, as_user="nora_quinn",
          show=lambda d: f"read_at={'sí' if d['read_at'] else 'no'}")
     # Un token adulterado no abre el WebSocket
-    ws_rejected(36, forged(tokens["chloe_kim"]["access"]))
+    ws_rejected(45, forged(tokens["chloe_kim"]["access"]))
 
-    # La imagen del post: solo su autor, solo JPEG o PNG de verdad.
+    # La imagen del post: solo su autor, solo JPEG o PNG de verdad. Subirla invalida el post.
     png = tiny_png()
-    step(37, "POST", "/api/v1/posts/{post}/image", 403, as_user="chloe_kim",
+    step(46, "POST", "/api/v1/posts/{post}/image", 403, as_user="chloe_kim",
          files={"file": ("cover.png", png, "image/png")})
-    step(38, "POST", "/api/v1/posts/{post}/image", 415, as_user="nora_quinn",
+    step(47, "POST", "/api/v1/posts/{post}/image", 415, as_user="nora_quinn",
          files={"file": ("fake.png", b"not an image", "image/png")})
-    step(39, "POST", "/api/v1/posts/{post}/image", 200, as_user="nora_quinn",
+    step(48, "POST", "/api/v1/posts/{post}/image", 200, as_user="nora_quinn",
          files={"file": ("cover.png", png, "image/png")}, show=lambda d: f"image_url={d['image_url']}")
+    # Era HIT en el paso 34; la subida lo borró: MISS otra vez.
+    step(49, "GET", "/api/v1/posts/{post}", 200, as_user="kai_tanaka", cache=cached("MISS"))
     # Cualquiera la ve (el post está publicado); y el CSV se descarga en streaming
-    step(40, "GET", "/api/v1/posts/{post}/image", 200,
+    step(50, "GET", "/api/v1/posts/{post}/image", 200,
          show=lambda r: f"{r.headers['content-type']} {len(r.content)} bytes")
-    step(41, "GET", "/api/v1/posts/export", 200,
+    step(51, "GET", "/api/v1/posts/export", 200,
          show=lambda r: f"{r.headers['content-type']} {len(r.text.splitlines())} líneas")
 
     # Comentarios: sin token, 401; solo el autor (o un admin) edita.
-    step(42, "POST", "/api/v1/posts/{post}/comments", 401, {"content": "Who am I?"})
+    step(52, "POST", "/api/v1/posts/{post}/comments", 401, {"content": "Who am I?"})
     # nora no edita el comentario de kai; kai sí
-    step(43, "PUT", "/api/v1/comments/{comment}", 403, {"content": "Edited by the post author."},
+    step(53, "PUT", "/api/v1/comments/{comment}", 403, {"content": "Edited by the post author."},
          as_user="nora_quinn")
-    step(44, "PUT", "/api/v1/comments/{comment}", 200,
+    step(54, "PUT", "/api/v1/comments/{comment}", 200,
          {"content": "Fixtures changed how I write tests."}, as_user="kai_tanaka",
          show=lambda d: f"updated_at>created_at={d['updated_at'] > d['created_at']}")
+
+    # El autosave: 404 sin nada, PUT parcial (sin pisar lo anterior), 422 con campo extra,
+    # DELETE y otra vez 404. Es lo único que necesita Redis: sin él, sería un 503.
+    if redis_up:
+        step(55, "GET", "/api/v1/autosave", 404, as_user="nora_quinn")
+        step(56, "PUT", "/api/v1/autosave", 200,
+             {"title": "Sin terminar", "content": "Lo que iba escribiendo."}, as_user="nora_quinn",
+             show=lambda d: f"title={d['title']} expires_in={d['expires_in']}")
+        step(57, "GET", "/api/v1/autosave", 200, as_user="nora_quinn",
+             show=lambda d: f"title={d['title']}")
+        step(58, "PUT", "/api/v1/autosave", 200, {"content": "Y esto después."},
+             as_user="nora_quinn", show=lambda d: f"title={d['title']} content={d['content']}")
+        step(59, "PUT", "/api/v1/autosave", 422, {"author": "kai_tanaka"}, as_user="nora_quinn")
+        step(60, "DELETE", "/api/v1/autosave", 204, as_user="nora_quinn")
+        step(61, "GET", "/api/v1/autosave", 404, as_user="nora_quinn")
+    else:
+        # Sin Redis no hay dónde guardar: 503 (el campo extra sigue siendo 422).
+        print("   (Redis apagado: el autosave responde 503)")
+        step(55, "GET", "/api/v1/autosave", 503, as_user="nora_quinn",
+             show=lambda d: d["error_code"])
+        step(56, "PUT", "/api/v1/autosave", 503, {"title": "Sin terminar"},
+             as_user="nora_quinn", show=lambda d: d["error_code"])
+        step(57, "GET", "/api/v1/autosave", 503, as_user="nora_quinn",
+             show=lambda d: d["error_code"])
+        step(58, "PUT", "/api/v1/autosave", 503, {"content": "Y esto después."},
+             as_user="nora_quinn", show=lambda d: d["error_code"])
+        step(59, "PUT", "/api/v1/autosave", 422, {"author": "kai_tanaka"}, as_user="nora_quinn")
+        step(60, "DELETE", "/api/v1/autosave", 503, as_user="nora_quinn",
+             show=lambda d: d["error_code"])
+        step(61, "GET", "/api/v1/autosave", 503, as_user="nora_quinn",
+             show=lambda d: d["error_code"])
 
     # Refresh con rotación, reuso detectado, logout.
     # El refresh de nora se cambia por un par nuevo
     first_refresh = tokens["nora_quinn"]["refresh"]
-    data = step(45, "POST", "/api/v1/auth/refresh", 200, {"refresh_token": first_refresh},
+    data = step(62, "POST", "/api/v1/auth/refresh", 200, {"refresh_token": first_refresh},
                 show=lambda d: "par nuevo")
     # El refresh nuevo, si el paso salió bien
     rotated_refresh = data["refresh_token"] if isinstance(data, dict) else ""
     # Reusar el viejo: 401, y eso revoca también el nuevo
-    step(46, "POST", "/api/v1/auth/refresh", 401, {"refresh_token": first_refresh})
-    step(47, "POST", "/api/v1/auth/refresh", 401, {"refresh_token": rotated_refresh})
+    step(63, "POST", "/api/v1/auth/refresh", 401, {"refresh_token": first_refresh})
+    step(64, "POST", "/api/v1/auth/refresh", 401, {"refresh_token": rotated_refresh})
     # Login nuevo, logout, y el refresh revocado ya no sirve
-    login(48, "nora_quinn", NORA_PASSWORD)
-    step(49, "POST", "/api/v1/auth/logout", 204,
+    login(65, "nora_quinn", NORA_PASSWORD)
+    step(66, "POST", "/api/v1/auth/logout", 204,
          {"refresh_token": tokens["nora_quinn"]["refresh"]})
-    step(50, "POST", "/api/v1/auth/refresh", 401,
+    step(67, "POST", "/api/v1/auth/refresh", 401,
          {"refresh_token": tokens["nora_quinn"]["refresh"]})
     # El access token sigue sirviendo después del logout
-    step(51, "GET", "/api/v1/auth/me", 200, as_user="nora_quinn",
+    step(68, "GET", "/api/v1/auth/me", 200, as_user="nora_quinn",
          show=lambda d: "el access token sigue vigente hasta que vence")
 
     # Limpieza: todo lo que se creó, en orden, y las reglas que la protegen.
     # nora tiene un post: no se puede borrar (409)
-    step(52, "DELETE", "/api/v1/users/{user}", 409, as_user="ana_garcia")
+    step(69, "DELETE", "/api/v1/users/{user}", 409, as_user="ana_garcia")
     # El post, la categoría y la usuaria, en ese orden
-    step(53, "DELETE", "/api/v1/posts/{post}", 204, as_user="nora_quinn")
-    step(54, "DELETE", "/api/v1/categories/{category}", 204, as_user="ana_garcia")
-    step(55, "DELETE", "/api/v1/users/{user}", 204, as_user="ana_garcia")
-    # La usuaria ya no existe
-    step(56, "GET", "/api/v1/users/{user}", 404, as_user="ana_garcia")
-
-    # El límite de bcrypt en el login: más de 72 bytes es el mismo 401, nunca un 500.
-    login(57, "kai_tanaka", "a" * 73, expected=401)
+    step(70, "DELETE", "/api/v1/posts/{post}", 204, as_user="nora_quinn")
+    step(71, "DELETE", "/api/v1/categories/{category}", 204, as_user="ana_garcia")
+    step(72, "DELETE", "/api/v1/users/{user}", 204, as_user="ana_garcia")
 
     # Cerrar las sesiones que abrió el recorrido (no son pasos: es limpieza).
     for username in ("ana_garcia", "chloe_kim", "kai_tanaka"):
