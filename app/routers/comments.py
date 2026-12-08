@@ -1,5 +1,7 @@
 # APIRouter, BackgroundTasks, Depends y status de FastAPI
 from fastapi import APIRouter, BackgroundTasks, Depends, status
+# El cliente de Redis: el aviso se publica ahí (Semana 11)
+from redis.asyncio import Redis
 
 # El service, el usuario (obligatorio u opcional) y los schemas
 from app.dependencies import get_comment_service, get_current_user, get_optional_user
@@ -8,6 +10,8 @@ from app.models import User
 from app.schemas.comment import CommentCreate, CommentResponse, CommentUpdate
 from app.tasks import push_notification, send_comment_email
 from app.services.comment_service import CommentService
+# La dependencia que entrega el cliente de Redis de la app
+from app.redis_client import get_redis
 
 # Sin prefix propio: sus rutas empiezan con /posts/... y con /comments/...
 # El /api/v1 lo pone api_router
@@ -46,6 +50,8 @@ async def create_comment(
     # Quien manda el token es el autor del comentario
     author: User = Depends(get_current_user),
     comments: CommentService = Depends(get_comment_service),
+    # El cliente de Redis, para publicar el aviso
+    redis: Redis = Depends(get_redis),
 ) -> CommentResponse:
     """Agrega un comentario a tu nombre. Cualquier usuario con sesión puede comentar.
     Si el post es de otro, su autor recibe una notificación al instante."""
@@ -55,7 +61,7 @@ async def create_comment(
     # Se pasa el id, no el objeto: cada tarea abre su propia sesión y lo vuelve a leer.
     if notification is not None:
         # Primero el WebSocket (rápido), después el email (lento): corren en ese orden
-        background_tasks.add_task(push_notification, notification.id)
+        background_tasks.add_task(push_notification, redis, notification.id)
         background_tasks.add_task(send_comment_email, notification.id)
     # La respuesta sale ya, con el comentario
     return comment

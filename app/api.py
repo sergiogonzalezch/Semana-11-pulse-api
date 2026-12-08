@@ -4,8 +4,8 @@
 from fastapi import APIRouter
 
 # Los routers de cada recurso; cada uno trae su prefix (/auth, /posts...) y su tag.
-# notifications y ws son los de la Week 10
-from app.routers import auth, categories, comments, notifications, posts, users, ws
+# notifications y ws son los de la Week 10; autosave, el de la Semana 11
+from app.routers import auth, autosave, categories, comments, notifications, posts, users, ws
 
 # El prefix de la versión vive en UN solo lugar: una v2 sería otro router como este
 api_router = APIRouter(prefix="/api/v1")
@@ -21,3 +21,5 @@ api_router.include_router(comments.router)
 # Las notificaciones (HTTP) y el canal en tiempo real (WebSocket)
 api_router.include_router(notifications.router)
 api_router.include_router(ws.router)
+# El autoguardado del editor, en Redis
+api_router.include_router(autosave.router)

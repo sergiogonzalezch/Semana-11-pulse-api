@@ -97,6 +97,14 @@ class FileTooLargeError(PulseError):
     error_code = "FILE_TOO_LARGE"
 
 
+# El error de dominio para el 503
+class ServiceUnavailableError(PulseError):
+    """503: algo de lo que depende esta ruta (Redis, para el autoguardado) no contesta."""
+
+    # El código que viaja en el JSON de error
+    error_code = "SERVICE_UNAVAILABLE"
+
+
 # Cada constraint UNIQUE de la Week 7, con el recurso y el campo que protege.
 # Los nombres son los de PostgreSQL (y los de la naming convention de Base).
 UNIQUE_CONSTRAINTS: dict[str, tuple[str, str]] = {

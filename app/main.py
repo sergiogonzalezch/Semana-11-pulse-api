@@ -1,9 +1,10 @@
 """El punto de entrada: la app de FastAPI, su arranque, sus middlewares y sus errores."""
 
 # logging para configurar el formato; time para el uptime
+import asyncio
 import logging
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import AsyncIterator
 
 # FastAPI, CORS, Depends, Request y el formato de error de FastAPI
@@ -26,6 +27,8 @@ from app.exceptions import (
     InUseError,
     NotFoundError,
     PulseError,
+    # Nuevo en la Semana 11: 503
+    ServiceUnavailableError,
     UnauthorizedError,
     UnsupportedMediaTypeError,
 )
@@ -33,8 +36,8 @@ from app.exceptions import (
 from app.middleware.errors import ErrorHandlingMiddleware
 from app.middleware.rate_limit import rate_limit_middleware
 from app.middleware.request_logging import RequestLoggingMiddleware
-# El manager de WebSockets (para contar las conexiones)
-from app.realtime import manager
+# El manager de WebSockets (para contar las conexiones) y el listener de pub/sub
+from app.realtime import listen, manager
 # El cliente de Redis: crearlo, revisarlo al arrancar y pedirlo como dependencia
 from app.redis_client import check_redis, create_redis_client, get_redis
 
@@ -54,6 +57,8 @@ ERROR_STATUS: dict[type[PulseError], int] = {
     InUseError: 409,
     FileTooLargeError: 413,
     UnsupportedMediaTypeError: 415,
+    # Redis no contesta y la ruta no puede seguir sin él
+    ServiceUnavailableError: 503,
 }
 
 
@@ -78,11 +83,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     redis_version = await check_redis(app.state.redis)
     if redis_version is not None:
         logger.info("redis connected: %s", redis_version)
+    # El listener de pub/sub: corre en segundo plano mientras viva la app. Si Redis no
+    # está, reintenta solo cada segundo (no frena el arranque)
+    listener = asyncio.create_task(listen(app.state.redis))
     # Cuándo arrancó: el health check calcula el uptime
     app.state.started_at = time.monotonic()
     logger.info("%s %s ready on :8000", settings.app_name, settings.version)
     # Aquí corre la app: el yield separa el arranque del apagado
     yield
+    # Al apagar: el listener primero (usa el cliente de Redis, que se cierra después)
+    listener.cancel()
+    with suppress(asyncio.CancelledError):
+        await listener
     # Se cierran las conexiones del pool
     await engine.dispose()
     logger.info("database connections closed")
@@ -96,6 +108,11 @@ app = FastAPI(
     title=settings.app_name,
     version=settings.version,
     lifespan=lifespan,
+    openapi_tags=[
+        # La sección de la Semana 11
+        {"name": "autosave",
+         "description": "Lo que estás escribiendo, guardado en Redis mientras escribes."},
+    ],
 )
 
 # --- Middlewares -------------------------------------------------------------------------

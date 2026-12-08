@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     cache_ttl_post: int = 300
     cache_ttl_post_list: int = 60
     cache_ttl_user: int = 600
+    # El autoguardado del editor vence si nadie lo toca en un día
+    autosave_ttl_seconds: int = 86400
 
     # Revisa la URL apenas se lee, antes de que la app arranque
     @field_validator("database_url")

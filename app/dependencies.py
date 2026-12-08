@@ -31,8 +31,9 @@ from app.schemas.post import PostStatus
 # El Enum de roles, para la firma de require_role
 from app.schemas.user import UserRole
 from app.security import ACCESS, decode_token
-# Los services que arma cada dependencia
+# Los services que arma cada dependencia (el del autoguardado es de la Semana 11)
 from app.services.auth_service import AuthService
+from app.services.autosave_service import AutosaveService
 from app.services.category_service import CategoryService
 from app.services.comment_service import CommentService
 # Y su service
@@ -88,6 +89,11 @@ def get_notification_service(db: AsyncSession = Depends(get_db)) -> Notification
 
 def get_auth_service(db: AsyncSession = Depends(get_db)) -> AuthService:
     return AuthService(db, UserRepository(db), RefreshTokenRepository(db))
+
+
+# El autoguardado vive solo en Redis: su service no recibe la sesión de la base
+def get_autosave_service(redis: Redis = Depends(get_redis)) -> AutosaveService:
+    return AutosaveService(redis)
 
 
 # --- Autenticación -----------------------------------------------------------------------

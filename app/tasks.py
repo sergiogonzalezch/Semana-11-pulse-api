@@ -18,11 +18,14 @@ from typing import Any
 
 # aiofiles escribe archivos sin bloquear el event loop
 import aiofiles
+# El cliente de Redis y su excepción base: los avisos se publican en Redis (Semana 11)
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
-# La configuración, la fábrica de sesiones y el manager de WebSockets
+# La configuración, la fábrica de sesiones, el manager de WebSockets y la publicación
 from app.config import settings
 from app.database import async_session_factory
-from app.realtime import manager
+from app.realtime import manager, publish
 # Los repositories y el schema con el que viaja la notificación
 from app.repositories.notification_repository import NotificationRepository
 from app.repositories.user_repository import UserRepository
@@ -39,8 +42,11 @@ async def append_line(path: Path, line: str) -> None:
         await file.write(line + "\n")
 
 
-async def push_notification(notification_id: int) -> None:
-    """Manda la notificación por WebSocket a su destinatario, si está conectado."""
+async def push_notification(client: Redis, notification_id: int) -> None:
+    """Publica la notificación en Redis: cada worker se la manda por WebSocket a su
+    destinatario, si tiene una pestaña abierta en ese worker. Sin Redis, solo este worker.
+
+    client es el cliente de Redis de la app (no es del request: vive lo que vive la app)."""
     try:
         # Una sesión propia: la del request es del request
         async with async_session_factory() as db:
@@ -51,11 +57,18 @@ async def push_notification(notification_id: int) -> None:
             return
         # El mismo JSON que devuelve GET /notifications
         payload = NotificationResponse.model_validate(notification).model_dump(mode="json")
-        delivered = await manager.send_to_user(
-            notification.user_id, {"type": "notification", "data": payload}
-        )
-        # Cero si no estaba conectado: no es un error, la lee después
-        logger.info("notification %s pushed to %s connection(s)", notification_id, delivered)
+        # Lo que viaja: el tipo de mensaje y la notificación
+        message = {"type": "notification", "data": payload}
+        try:
+            # A Redis: lo reciben todos los workers que estén escuchando
+            receivers = await publish(client, notification.user_id, message)
+            logger.info("notification %s published to %s worker(s)", notification_id, receivers)
+        # Sin Redis, al menos las pestañas de este worker (y la base la tiene igual)
+        except RedisError as exc:
+            # El manager de ESTE worker, como en la Semana 10
+            delivered = await manager.send_to_user(notification.user_id, message)
+            logger.warning("redis unavailable (%s): notification %s pushed locally to %s "
+                           "connection(s)", exc, notification_id, delivered)
     # Cualquier error queda en el log, con su traceback
     except Exception:
         logger.exception("push of notification %s failed", notification_id)
