@@ -31,8 +31,9 @@ from app.exceptions import (
 )
 # Los tres middlewares, de dentro hacia fuera
 from app.middleware.errors import ErrorHandlingMiddleware
-from app.middleware.rate_limit import RateLimitMiddleware
+from app.middleware.rate_limit import rate_limit_middleware
 from app.middleware.request_logging import RequestLoggingMiddleware
+# El manager de WebSockets (para contar las conexiones)
 from app.realtime import manager
 # El cliente de Redis: crearlo, revisarlo al arrancar y pedirlo como dependencia
 from app.redis_client import check_redis, create_redis_client, get_redis
@@ -82,7 +83,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("%s %s ready on :8000", settings.app_name, settings.version)
     # Aquí corre la app: el yield separa el arranque del apagado
     yield
-    # Al apagar: se cierran las conexiones del pool
+    # Se cierran las conexiones del pool
     await engine.dispose()
     logger.info("database connections closed")
     # Y las del pool de Redis
@@ -102,8 +103,8 @@ app = FastAPI(
 # Orden final: CORS (externo) -> tracing -> errores -> rate limit (interno).
 # Así un 429 o un 500 igual salen con CORS y con X-Request-ID, y quedan en el log.
 
-# El más interno: cuenta antes de llegar a la app
-app.add_middleware(RateLimitMiddleware)
+# El más interno: cuenta antes de llegar a la app (los contadores viven en Redis)
+app.middleware("http")(rate_limit_middleware)
 # Atrapa los 500 que no hayan manejado los handlers
 app.add_middleware(ErrorHandlingMiddleware)
 # El id y el tiempo de cada request
@@ -117,7 +118,7 @@ app.add_middleware(
     allow_headers=["*"],
     # Headers de la respuesta que el JavaScript del navegador puede leer
     expose_headers=["X-Request-ID", "X-Process-Time", "X-RateLimit-Limit",
-                    "X-RateLimit-Remaining", "Retry-After", "X-Cache"],
+                    "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After", "X-Cache"],
 )
 
 
